@@ -21,16 +21,12 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
     Primitives<T, RedOp, FanAsymmetric<0, 1>, 1, Proto, 1>
       prims(tid, tn, nullptr, &work->sendRank, work->sendAddr, nullptr,
             /*redOpArg(ignored)=*/0, group, 1, 1, nullptr, work, stepSize);
-    //if (tid == 0) printf("NCCL send start rank %d chan %d peer %d addr %p bytes %llu\n",
-    //  ncclShmem.comm.rank, ncclShmem.channelId, work->sendRank, work->sendAddr, (unsigned long long)bytes);
     size_t cursor = 0;
     do {
       int n = min(size_t(chunkSize), bytes-cursor);
       prims.directSend(cursor, cursor, n);
       cursor += n;
     } while (cursor < bytes);
-    //if (tid == 0) printf("NCCL send end   rank %d chan %d peer %d addr %p bytes %llu\n",
-    //  ncclShmem.comm.rank, ncclShmem.channelId, work->sendRank, work->sendAddr, (unsigned long long)bytes);
   }
 
   template<typename Proto>
@@ -42,16 +38,12 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
     Primitives<T, RedOp, FanAsymmetric<1, 0>, 1, Proto, 1>
       prims(tid, tn, &work->recvRank, nullptr, nullptr, work->recvAddr,
             /*redOpArg(ignored)=*/0, group, 1, 1, nullptr, work, stepSize);
-    //if (tid == 0) printf("NCCL recv start rank %d chan %d peer %d addr %p bytes %llu\n",
-    //  ncclShmem.comm.rank, ncclShmem.channelId, work->recvRank, work->recvAddr, (unsigned long long)bytes);
     size_t cursor = 0;
     do {
       int n = min(size_t(chunkSize), bytes-cursor);
       prims.directRecv(cursor, n);
       cursor += n;
     } while (cursor < bytes);
-    //if (tid == 0) printf("NCCL recv end   rank %d chan %d peer %d addr %p bytes %llu\n",
-    //  ncclShmem.comm.rank, ncclShmem.channelId, work->recvRank, work->recvAddr, (unsigned long long)bytes);
   }
 
   __device__ __forceinline__ void run() {
