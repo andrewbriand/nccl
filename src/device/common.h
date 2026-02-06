@@ -132,7 +132,12 @@ __device__ __forceinline__ void loadWorkBatchToShmem(
   int lane = tid%WARP_SIZE;
   int workCursor = 0; // num works written in previous loop iterations.
   while (true) {
-    struct ncclDevWorkBatch batch = ((struct ncclDevWorkBatch*)(args+1))[batchIx];
+    struct ncclDevWorkBatch batch;
+    if (args->batchBuf != nullptr) {
+      batch = args->batchBuf[batchIx]; // global memory load (overflow case)
+    } else {
+      batch = ((struct ncclDevWorkBatch*)(args+1))[batchIx]; // ld.param (inline case)
+    }
 
     // fnsOfBitset[n] = index of n'th set bit in batch.offsetBitset.
     // PTX has instruction "fns" (find n-th set) but it expands to a lot of SASS,

@@ -328,6 +328,9 @@ struct ncclKernelPlan {
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> workQueue;
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next> cleanupQueue;
   void* workBufPersistent;
+  void* batchBufPersistent; // device memory for overflow batch array (freed in reclaimPlan)
+  struct ncclDevWorkBatch* batchBufHost; // host staging buffer for overflow batches (memScoped)
+  int batchBufCount; // number of batches in overflow staging buffer
 
   struct ncclIntruQueue<struct ncclTaskP2p, &ncclTaskP2p::next> p2pTaskQueue;
   struct ncclIntruQueue<struct ncclTaskBcast, &ncclTaskBcast::next> bcastTaskQueue;

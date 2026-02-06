@@ -201,24 +201,43 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   if (plan->isSymColl) return;
   plan->threadPerBlock = std::max(plan->threadPerBlock, NCCL_MIN_NTHREADS);
 
+  // Determine if batches fit inline in kernel args or need to overflow to device memory.
+  bool batchesInline = (sizeof(ncclDevKernelArgs) + batchBytes <= comm->workArgsBytes);
+
   // If we can fit everything into the kernel args we do so.
-  if (sizeof(ncclDevKernelArgs) + batchBytes + workBytes <= comm->workArgsBytes) {
+  if (batchesInline && sizeof(ncclDevKernelArgs) + batchBytes + workBytes <= comm->workArgsBytes) {
     plan->workStorageType = ncclDevWorkStorageTypeArgs;
   }
-  plan->kernelArgsSize = sizeof(struct ncclDevKernelArgs) + batchBytes;
-  plan->kernelArgsSize += (plan->workStorageType == ncclDevWorkStorageTypeArgs) ? workBytes : 0;
+  if (batchesInline) {
+    plan->kernelArgsSize = sizeof(struct ncclDevKernelArgs) + batchBytes;
+    plan->kernelArgsSize += (plan->workStorageType == ncclDevWorkStorageTypeArgs) ? workBytes : 0;
+  } else {
+    // Batches overflow: kernel args only contains the fixed-size header.
+    plan->kernelArgsSize = sizeof(struct ncclDevKernelArgs);
+  }
   plan->kernelArgsSize = alignUp(plan->kernelArgsSize, 16);
   plan->kernelArgs = (struct ncclDevKernelArgs*)ncclMemoryStackAlloc(&comm->memScoped, plan->kernelArgsSize, /*align=*/16);
   plan->kernelArgs->comm = comm->devComm;
   plan->kernelArgs->channelMask = plan->channelMask;
   plan->kernelArgs->workStorageType = plan->workStorageType;
+  plan->kernelArgs->batchBuf = nullptr; // set in uploadWork for overflow case
 
-  // Put batches into the kernel arguments. The first batch for each channel
-  // must be located at batchZero[blockIdx.x]. To achieve this we round robin
-  // over the channels in ascending order until they're exhausted.
+  // Put batches into kernel args (inline) or a staging buffer (overflow).
+  // The first batch for each channel must be located at batchZero[blockIdx.x].
+  // To achieve this we round robin over the channels in ascending order until
+  // they're exhausted.
+  struct ncclDevWorkBatch* batchZero;
+  if (batchesInline) {
+    batchZero = (struct ncclDevWorkBatch*)(plan->kernelArgs+1);
+    plan->batchBufHost = nullptr;
+    plan->batchBufCount = 0;
+  } else {
+    batchZero = (struct ncclDevWorkBatch*)ncclMemoryStackAlloc(&comm->memScoped, batchBytes, /*align=*/16);
+    plan->batchBufHost = batchZero;
+    plan->batchBufCount = plan->nWorkBatches;
+  }
   uint64_t hasBatchMask = plan->channelMask;
   struct ncclDevWorkBatch* batchPrev[MAXCHANNELS] = {}; // {0...}
-  struct ncclDevWorkBatch* batchZero = (struct ncclDevWorkBatch*)(plan->kernelArgs+1);
   int batchIx = 0;
   while (hasBatchMask != 0) {
     uint64_t tmpMask = hasBatchMask; // channels with a batch for this round.
@@ -288,6 +307,7 @@ bool ncclTestBudget(
   bool ok = false;
   ok |= (batchBytes + workBytes <= budget->inArgsBytes);
   ok |= (batchBytes <= budget->inArgsBytes) && (workBytes <= budget->outArgsBytes);
+  ok |= (workBytes <= budget->outArgsBytes); // batches overflow to device memory
   return ok;
 }
 
@@ -1145,11 +1165,12 @@ static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch,
       } else {
         // Ensure room for worst case of one new batch per channel.
         if (!ncclTestBudget(budget, plan->nWorkBatches+nChannelsMax, plan->workBytes + sizeof(struct ncclDevWorkP2p))) {
-          WARN("P2P plan rank %d kernel %d: BUDGET EXCEEDED at epoch %d round %d, remaining tasks go to next kernel", comm->rank, planId, *p2pEpoch, round);
+          WARN("P2P schedule rank %d: kernel args budget exceeded (%d batches), splitting remaining P2P ops to a new kernel. "
+               "This may cause a hang if different ranks split at different boundaries. "
+               "Workaround: reduce channels with NCCL_MAX_NCHANNELS or increase budget with NCCL_WORK_ARGS_BYTES.",
+               comm->rank, plan->nWorkBatches);
           return ncclSuccess;
         }
-        if (send) WARN("P2P plan rank %d kernel %d: send to peer %d addr %p bytes %zd", comm->rank, planId, sendRank, sendBuff, (size_t)sendBytes);
-        if (recv) WARN("P2P plan rank %d kernel %d: recv from peer %d addr %p bytes %zd", comm->rank, planId, recvRank, recvBuff, (size_t)recvBytes);
         struct ncclTaskP2p* p2pTasks[2] = { recv, send };
         NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, *p2pEpoch, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes, planTotalTasks, p2pTasks));
         if (send != nullptr) {
@@ -1214,13 +1235,16 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
 
   size_t workBytes = plan->workBytes;
   size_t batchBytes = plan->nWorkBatches*sizeof(struct ncclDevWorkBatch);
+  bool batchOverflow = (plan->batchBufHost != nullptr);
   void* fifoBufHost;
   uint32_t fifoCursor, fifoMask;
+  uint32_t batchFifoCursor = 0;
 
   switch (plan->workStorageType) {
   case ncclDevWorkStorageTypeArgs:
     plan->kernelArgs->workBuf = nullptr;
     fifoBufHost = (void*)plan->kernelArgs;
+    // batchOverflow can't happen for Args case (finishPlan ensures this)
     fifoCursor = sizeof(ncclDevKernelArgs) + batchBytes;
     fifoMask = ~0u;
     break;
@@ -1228,6 +1252,16 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
     fifoBufHost = comm->workFifoBuf;
     fifoCursor = comm->workFifoProduced;
     fifoMask = comm->workFifoBytes-1;
+    if (batchOverflow) {
+      // Reserve FIFO space for batches, ensuring contiguity (no wrap-around).
+      batchFifoCursor = fifoCursor;
+      uint32_t batchStartInBuf = batchFifoCursor & fifoMask;
+      if (batchStartInBuf + batchBytes > comm->workFifoBytes) {
+        // Would wrap: pad to start of buffer
+        batchFifoCursor += comm->workFifoBytes - batchStartInBuf;
+      }
+      fifoCursor = batchFifoCursor + alignUp((uint32_t)batchBytes, (uint32_t)16);
+    }
     NCCLCHECK(waitWorkFifoAvailable(comm, fifoCursor + workBytes));
     plan->kernelArgs->workBuf = comm->workFifoBufDev;
     break;
@@ -1247,15 +1281,26 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
   }
   plan->kernelArgs->workMask = fifoMask;
 
-  // Batches were placed after kernelArgs by finishPlan(). Only thing left to
-  // do is translate the work offset from zero based (in plan) to:
-  //  ncclDevWorkStorageTypeArgs: offset from beginning of kernel args
-  //  ncclDevWorkStorageTypeFifo: offset from base of fifo
-  //  ncclDevWorkStorageTypePersistent: no translation since our dedicated buffer will also begin at zero.
-  struct ncclDevWorkBatch* batchZero = (struct ncclDevWorkBatch*)(plan->kernelArgs+1);
+  // Translate work offsets in batches. Batches are either inline in kernel args
+  // (at (kernelArgs+1)) or in a host staging buffer (overflow case).
+  struct ncclDevWorkBatch* batchZero;
+  if (batchOverflow) {
+    batchZero = plan->batchBufHost;
+  } else {
+    batchZero = (struct ncclDevWorkBatch*)(plan->kernelArgs+1);
+  }
   for (int b=0; b < plan->nWorkBatches; b++) {
     batchZero[b].offsetBase += fifoCursor;
   }
+
+  // For FIFO batch overflow: copy staging buffer to FIFO and set batchBuf pointer.
+  if (batchOverflow && plan->workStorageType == ncclDevWorkStorageTypeFifo) {
+    memcpy((char*)fifoBufHost + (batchFifoCursor & fifoMask), plan->batchBufHost, batchBytes);
+    plan->kernelArgs->batchBuf = (struct ncclDevWorkBatch*)((char*)comm->workFifoBufDev + (batchFifoCursor & fifoMask));
+  } else if (!batchOverflow) {
+    plan->kernelArgs->batchBuf = nullptr;
+  }
+  // For persistent batch overflow: batchBuf is set after cudaMallocAsync below.
 
   // Write the channel-shared work structs.
   struct ncclWorkList* workNode = ncclIntruQueueHead(&plan->workQueue);
@@ -1298,6 +1343,16 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
 
       // coverity[uninit_use_in_call:FALSE] => fifoBufHost is never NULL
       CUDACHECKGOTO(cudaMemcpyAsync(fifoBufDev, fifoBufHost, workBytes, cudaMemcpyDefault, deviceStream), result, fail);
+
+      // Upload overflow batch data to device memory if needed.
+      if (batchOverflow) {
+        void* batchBufDev = nullptr;
+        CUDACHECKGOTO(cudaMallocAsync(&batchBufDev, batchBytes, comm->memPool, deviceStream), result, fail);
+        plan->batchBufPersistent = batchBufDev;
+        plan->kernelArgs->batchBuf = (struct ncclDevWorkBatch*)batchBufDev;
+        CUDACHECKGOTO(cudaMemcpyAsync(batchBufDev, plan->batchBufHost, batchBytes, cudaMemcpyDefault, deviceStream), result, fail);
+      }
+
       cudaEvent_t memcpyDone;
       CUDACHECKGOTO(cudaEventCreateWithFlags(&memcpyDone, cudaEventDisableTiming), result, fail);
       CUDACHECKGOTO(cudaEventRecord(memcpyDone, deviceStream), result, fail);
@@ -1420,6 +1475,9 @@ static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* 
       cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
       CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
       CUDACHECK(cudaFree(plan->workBufPersistent));
+      if (plan->batchBufPersistent != nullptr) {
+        CUDACHECK(cudaFree(plan->batchBufPersistent));
+      }
       CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
     }
   }
@@ -1523,6 +1581,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
+      plan->batchBufPersistent = nullptr;
+      plan->batchBufHost = nullptr;
+      plan->batchBufCount = 0;
       // finishPlan() promotes ncclDevWorkStorageType[Fifo|Persistent]->Args if the work can fit.
       plan->workStorageType = persistent ? ncclDevWorkStorageTypePersistent
                                          : ncclDevWorkStorageTypeFifo;
