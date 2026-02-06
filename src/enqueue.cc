@@ -1089,7 +1089,7 @@ static int calcP2pChannelCount(size_t totalSize, int minChannels, int maxChannel
   return nChannels;
 }
 
-static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch, struct ncclKernelPlan* plan, struct ncclKernelPlanBudget* budget, int planId) {
+static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch, struct ncclKernelPlan* plan, struct ncclKernelPlanBudget* budget) {
   int nRanks = comm->nRanks;
   struct ncclKernelPlanner::Peer* peers = comm->planner.peers;
 
@@ -1145,7 +1145,6 @@ static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch,
       } else {
         // Ensure room for worst case of one new batch per channel.
         if (!ncclTestBudget(budget, plan->nWorkBatches+nChannelsMax, plan->workBytes + sizeof(struct ncclDevWorkP2p))) {
-          WARN("P2P plan rank %d kernel %d: BUDGET EXCEEDED at epoch %d round %d, remaining tasks go to next kernel", comm->rank, planId, *p2pEpoch, round);
           return ncclSuccess;
         }
         if (send) WARN("P2P plan rank %d kernel %d: send to peer %d addr %p bytes %zd", comm->rank, planId, sendRank, sendBuff, (size_t)sendBytes);
@@ -1580,7 +1579,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
           }
           // And only drain p2p tasks once colls are depleted.
           if (planner->nTasksColl == 0 && planner->nTasksBcast == 0 && planner->nTasksP2p != 0) {
-            NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, &p2pEpoch, plan, &budget, nPlans), result, failure);
+            NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, &p2pEpoch, plan, &budget), result, failure);
           }
         }
 
